@@ -1,14 +1,41 @@
 import os
+import csv
+import json
 import time
 import base64
 import threading
+from pathlib import Path
 from collections import deque
 
 import cv2
 import numpy as np
+import requests
 
 # Must be set before opening RTSP streams with cv2.CAP_FFMPEG.
 os.environ["OPENCV_FFMPEG_CAPTURE_OPTIONS"] = "rtsp_transport;tcp"
+
+# ---------------------------------------------------------
+# Config (Your Live Kaggle ngrok Tunnel)
+# ---------------------------------------------------------
+SOURCE = 0  # 0 for webcam, or "rtsp://..." for an IP CCTV camera
+
+ENDPOINT = "https://whisking-crumb-cushy.ngrok-free.dev/v1/chat/completions"
+HEALTH_URL = "https://whisking-crumb-cushy.ngrok-free.dev/health"
+
+REQUEST_TIMEOUT_SEC = 20.0
+MAX_TOKENS = 90
+GRID_ROWS = 2
+GRID_COLS = 3
+WINDOW_SIZE = GRID_ROWS * GRID_COLS   # 6 frames
+TILE_SIZE = (320, 240)                # 2x3 grid -> 960x480 total
+JPEG_QUALITY = 75
+SAMPLE_INTERVAL = 0.55                # 6 frames x 0.55s = ~3.3s window
+MIN_MOTION_PIXELS = 2200              # Slight bump to reduce idle repeats
+MIN_FRAME_STD = 12.0                  # Skip occluded / flat-color frames
+
+LOG_DIR = Path("logs")
+CSV_PATH = LOG_DIR / "events.csv"
+JSONL_PATH = LOG_DIR / "events.jsonl"
 
 
 # ---------------------------------------------------------
@@ -28,12 +55,10 @@ class CameraStream:
     def _open_camera(self):
         if self.cap is not None:
             self.cap.release()
-
         if isinstance(self.source, int):
             cap = cv2.VideoCapture(self.source, cv2.CAP_DSHOW)
         else:
             cap = cv2.VideoCapture(self.source, cv2.CAP_FFMPEG)
-
         cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
         return cap
 
@@ -82,15 +107,15 @@ class CameraStream:
 
 
 # ---------------------------------------------------------
-# Step 1.2: Rolling 4-Frame Buffer & Motion Gate
+# Step 1.2: Rolling Multi-Frame Buffer & Motion Gate
 # ---------------------------------------------------------
 class MotionSampler:
     def __init__(
         self,
-        window_size=4,
-        sample_interval=0.75,
+        window_size=WINDOW_SIZE,
+        sample_interval=SAMPLE_INTERVAL,
         motion_threshold=25,
-        min_motion_pixels=1800,
+        min_motion_pixels=MIN_MOTION_PIXELS,
     ):
         self.window_size = window_size
         self.sample_interval = sample_interval
@@ -104,11 +129,9 @@ class MotionSampler:
         small = cv2.resize(frame, (320, 180))
         gray = cv2.cvtColor(small, cv2.COLOR_BGR2GRAY)
         gray = cv2.GaussianBlur(gray, (15, 15), 0)
-
         if self.prev_gray is None:
             self.prev_gray = gray
             return 0
-
         diff = cv2.absdiff(self.prev_gray, gray)
         _, thresh = cv2.threshold(diff, self.motion_threshold, 255, cv2.THRESH_BINARY)
         motion_score = int(cv2.countNonZero(thresh))
@@ -118,7 +141,6 @@ class MotionSampler:
     def update(self, frame, ts):
         if (ts - self.last_sample_time) < self.sample_interval:
             return False
-
         self.last_sample_time = ts
         stamp = time.strftime("%H:%M:%S", time.localtime(ts))
         motion_score = self._compute_motion(frame)
@@ -156,7 +178,6 @@ def compute_shared_roi(
         diff = cv2.absdiff(grays[i - 1], grays[i])
         _, thresh = cv2.threshold(diff, motion_threshold, 255, cv2.THRESH_BINARY)
         thresh = cv2.dilate(thresh, None, iterations=2)
-
         contours, _ = cv2.findContours(thresh, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
         for cnt in contours:
             if cv2.contourArea(cnt) < min_contour_area:
@@ -191,25 +212,37 @@ def crop_frames_with_roi(frames, box):
 
 
 # ---------------------------------------------------------
-# Step 1.4: 2x2 Storyboard Builder & JPEG/Base64 Encoder
+# Step 1.4: Configurable Storyboard Builder & JPEG/Base64 Encoder
 # ---------------------------------------------------------
-def build_storyboard(frames, stamps, tile_size=(384, 288), jpeg_quality=72):
-    assert len(frames) == 4 and len(stamps) == 4, "Expected 4 frames and 4 timestamps."
+def build_storyboard(
+    frames,
+    stamps,
+    grid_rows=GRID_ROWS,
+    grid_cols=GRID_COLS,
+    tile_size=TILE_SIZE,
+    jpeg_quality=JPEG_QUALITY,
+):
+    expected = grid_rows * grid_cols
+    assert len(frames) == expected and len(stamps) == expected, f"Expected {expected} frames."
     tw, th = tile_size
     tiles = []
 
     for idx, (frame, stamp) in enumerate(zip(frames, stamps), start=1):
         tile = cv2.resize(frame, (tw, th), interpolation=cv2.INTER_AREA)
         label = f"{idx} | {stamp}"
-        (txt_w, txt_h), baseline = cv2.getTextSize(label, cv2.FONT_HERSHEY_SIMPLEX, 0.55, 1)
-        cv2.rectangle(tile, (6, 6), (6 + txt_w + 10, 6 + txt_h + baseline + 8), (0, 0, 0), -1)
+        (txt_w, txt_h), baseline = cv2.getTextSize(label, cv2.FONT_HERSHEY_SIMPLEX, 0.5, 1)
+        cv2.rectangle(tile, (5, 5), (5 + txt_w + 8, 5 + txt_h + baseline + 6), (0, 0, 0), -1)
         cv2.putText(
-            tile, label, (11, 6 + txt_h + 4),
-            cv2.FONT_HERSHEY_SIMPLEX, 0.55, (255, 255, 255), 1, cv2.LINE_AA
+            tile, label, (9, 5 + txt_h + 3),
+            cv2.FONT_HERSHEY_SIMPLEX, 0.5, (255, 255, 255), 1, cv2.LINE_AA
         )
         tiles.append(tile)
 
-    grid = np.vstack((np.hstack((tiles[0], tiles[1])), np.hstack((tiles[2], tiles[3]))))
+    rows = [
+        np.hstack(tiles[r * grid_cols : (r + 1) * grid_cols])
+        for r in range(grid_rows)
+    ]
+    grid = np.vstack(rows)
     ok, buf = cv2.imencode(".jpg", grid, [int(cv2.IMWRITE_JPEG_QUALITY), jpeg_quality])
     if not ok:
         raise RuntimeError("Failed to JPEG-encode storyboard grid.")
@@ -220,15 +253,184 @@ def build_storyboard(frames, stamps, tile_size=(384, 288), jpeg_quality=72):
 
 
 # ---------------------------------------------------------
-# Main Loop (Steps 1.5 & 1.6 plug in right here next)
+# Steps 1.5 & 1.6: Sender (Drop-Oldest) & Logger
 # ---------------------------------------------------------
-if __name__ == "__main__":
-    SOURCE = 0  # Change to "rtsp://..." for an IP CCTV camera
-    cam = CameraStream(source=SOURCE).start()
-    sampler = MotionSampler(window_size=4, sample_interval=0.75, min_motion_pixels=1800)
+class InferenceLogger:
+    def __init__(self):
+        LOG_DIR.mkdir(exist_ok=True)
+        self.lock = threading.Lock()
+        self.csv_exists = CSV_PATH.exists()
 
-    print("[local_client] Running Steps 1.1-1.4. Press 'q' or Ctrl+C to quit.")
+    def record(self, start_ts, end_ts, description, jpeg_kb, prep_ms, api_ms, total_ms):
+        row = {
+            "start_ts": start_ts,
+            "end_ts": end_ts,
+            "description": description,
+            "jpeg_kb": round(jpeg_kb, 1),
+            "prep_ms": round(prep_ms, 1),
+            "api_ms": round(api_ms, 1),
+            "total_ms": round(total_ms, 1),
+        }
+
+        with self.lock:
+            with open(JSONL_PATH, "a", encoding="utf-8") as jf:
+                jf.write(json.dumps(row, ensure_ascii=False) + "\n")
+
+            with open(CSV_PATH, "a", newline="", encoding="utf-8") as cf:
+                writer = csv.DictWriter(cf, fieldnames=list(row.keys()))
+                if not self.csv_exists:
+                    writer.writeheader()
+                    self.csv_exists = True
+                writer.writerow(row)
+
+        print(
+            f"[{start_ts} -> {end_ts}] {description} "
+            f"| prep={prep_ms:.0f}ms api={api_ms:.0f}ms total={total_ms:.0f}ms "
+            f"({jpeg_kb:.1f} KB)",
+            flush=True,
+        )
+
+
+class VLMSender:
+    def __init__(self, endpoint, logger, timeout=REQUEST_TIMEOUT_SEC):
+        self.endpoint = endpoint
+        self.logger = logger
+        self.timeout = timeout
+
+        self.session = requests.Session()
+        self.session.headers.update({"Content-Type": "application/json"})
+
+        self.running = False
+        self.thread = None
+        self.lock = threading.Lock()
+        self.event = threading.Event()
+        self.latest_job = None  # Overwritten on every new window -> drop-oldest
+        self.dropped_count = 0
+        self.last_description = ""
+
+    def start(self):
+        self.running = True
+        self.thread = threading.Thread(target=self._worker_loop, daemon=True)
+        self.thread.start()
+        return self
+
+    def submit(self, job):
+        """Stores only the newest completed window (drops stale older ones)."""
+        with self.lock:
+            if self.latest_job is not None:
+                self.dropped_count += 1
+            self.latest_job = job
+        self.event.set()
+
+    def _build_payload(self, b64_str):
+        prev = f"Previous moment: {self.last_description}\n" if self.last_description else ""
+        prompt = (
+            f"{prev}"
+            f"These {WINDOW_SIZE} chronological frames read left-to-right, top-to-bottom "
+            f"({GRID_ROWS}x{GRID_COLS} grid). "
+            "Describe the visible actions, object interactions, and posture or expression changes "
+            "in 1-2 concise, factual sentences (20-35 words). "
+            "Focus on what changes compared to the previous moment. "
+            "Do not mention frames, grids, timestamps, or speculation (e.g., 'possibly')."
+        )
+        return {
+            "messages": [
+                {
+                    "role": "user",
+                    "content": [
+                        {
+                            "type": "image_url",
+                            "image_url": {"url": f"data:image/jpeg;base64,{b64_str}"},
+                        },
+                        {"type": "text", "text": prompt},
+                    ],
+                }
+            ],
+            "max_tokens": MAX_TOKENS,
+            "temperature": 0.15,
+            "presence_penalty": 0.0,
+            "chat_template_kwargs": {"enable_thinking": False},
+        }
+
+    def _worker_loop(self):
+        while self.running:
+            self.event.wait(timeout=0.5)
+            with self.lock:
+                job = self.latest_job
+                self.latest_job = None
+                self.event.clear()
+
+            if job is None:
+                continue
+
+            start_ts, end_ts, jpeg_bytes, b64_str, prep_ms, t_submit = job
+            payload = self._build_payload(b64_str)
+
+            t_api = time.perf_counter()
+            try:
+                resp = self.session.post(self.endpoint, json=payload, timeout=self.timeout)
+                api_ms = (time.perf_counter() - t_api) * 1000
+                total_ms = (time.perf_counter() - t_submit) * 1000 + prep_ms
+
+                if resp.status_code != 200:
+                    print(f"[API ERROR] HTTP {resp.status_code}: {resp.text[:200]}", flush=True)
+                    continue
+
+                data = resp.json()
+                text = data["choices"][0]["message"]["content"].strip().replace("\n", " ")
+                self.last_description = text
+                self.logger.record(
+                    start_ts=start_ts,
+                    end_ts=end_ts,
+                    description=text,
+                    jpeg_kb=len(jpeg_bytes) / 1024,
+                    prep_ms=prep_ms,
+                    api_ms=api_ms,
+                    total_ms=total_ms,
+                )
+            except requests.exceptions.RequestException as e:
+                print(f"[TUNNEL ERROR] {e} — skipping window and continuing.", flush=True)
+            except Exception as e:
+                print(f"[PARSE ERROR] {e}", flush=True)
+
+    def stop(self):
+        self.running = False
+        self.event.set()
+        if self.thread is not None:
+            self.thread.join(timeout=2.0)
+        self.session.close()
+
+
+# ---------------------------------------------------------
+# Main Loop
+# ---------------------------------------------------------
+def check_health():
+    try:
+        r = requests.get(
+            HEALTH_URL,
+            headers={"ngrok-skip-browser-warning": "true"},
+            timeout=8,
+        )
+        print(f"[Health] {r.status_code} -> {r.json()}")
+    except Exception as e:
+        print(f"[Health] Warning: could not reach tunnel ({e})")
+
+
+if __name__ == "__main__":
+    check_health()
+
+    logger = InferenceLogger()
+    sender = VLMSender(ENDPOINT, logger).start()
+    cam = CameraStream(source=SOURCE).start()
+    sampler = MotionSampler(
+        window_size=WINDOW_SIZE,
+        sample_interval=SAMPLE_INTERVAL,
+        min_motion_pixels=MIN_MOTION_PIXELS,
+    )
+
+    print(f"[local_client] Live monitoring started ({GRID_ROWS}x{GRID_COLS} grid). Press 'q' or Ctrl+C to quit.")
     last_grid = None
+    window_title = f"Local Client - {GRID_ROWS}x{GRID_COLS} Storyboard"
 
     try:
         while True:
@@ -247,18 +449,17 @@ if __name__ == "__main__":
                     box = compute_shared_roi(frames)
                     cropped = crop_frames_with_roi(frames, box)
                     grid, jpeg_bytes, b64_str = build_storyboard(cropped, stamps)
-                    elapsed_ms = (time.perf_counter() - t0) * 1000
+                    prep_ms = (time.perf_counter() - t0) * 1000
 
                     last_grid = grid
-                    print(
-                        f"[GRID] {stamps[0]}->{stamps[-1]} | "
-                        f"{grid.shape[1]}x{grid.shape[0]} | "
-                        f"{len(jpeg_bytes) / 1024:.1f} KB JPEG | "
-                        f"built in {elapsed_ms:.1f} ms"
-                    )
+                    if grid.std() >= MIN_FRAME_STD:
+                        sender.submit(
+                            (stamps[0], stamps[-1], jpeg_bytes, b64_str, prep_ms, time.perf_counter())
+                        )
+                        sampler.buffer.clear()
 
             if last_grid is not None:
-                cv2.imshow("Local Client - 2x2 Storyboard", last_grid)
+                cv2.imshow(window_title, last_grid)
 
             if cv2.waitKey(1) & 0xFF == ord("q"):
                 break
@@ -266,4 +467,5 @@ if __name__ == "__main__":
         print("\n[local_client] Stopped by user.")
     finally:
         cam.stop()
+        sender.stop()
         cv2.destroyAllWindows()
